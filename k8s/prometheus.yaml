@@ -1,0 +1,23 @@
+alertmanager:
+  enabled: false
+
+prometheus-pushgateway:
+  enabled: false
+
+server:
+  persistentVolume:
+    enabled: true
+    size: 5Gi
+  resources:
+    requests:
+      memory: "512Mi"
+      cpu: "250m"
+    limits:
+      memory: "1Gi"
+
+extraScrapeConfigs: |
+  - job_name: 'spring-boot-app'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['go-service.default.svc.cluster.local:80']
+    metrics_path: '/metrics'
