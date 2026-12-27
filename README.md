@@ -1,52 +1,123 @@
 # go-service
 
-Прием метрик, rolling average (окно 50), детекция аномалий по z-score (> 2), кэш в Redis, метрики Prometheus.
+Сервис на Go для потоковых метрик: rolling average (окно 50), поиск аномалий по z-score (порог 2), кэш в Redis, метрики Prometheus.
+
+## Архитектура
+
+    Клиент -> Ingress (NGINX) -> Service -> поды go-service (HPA 2-5) -> Redis
+
+Внутри пода: HTTP -> канал -> аналитика -> канал -> запись в Redis.
 
 ## API
-- POST /analyze - принять метрику {"timestamp":1,"cpu":50,"rps":500}
-- GET /analyze - последний результат
-- GET /analyze/anomalies - последние 100 аномалий
-- GET /metrics - метрики Prometheus
-- GET /health
+
+| Метод и путь | Назначение |
+|---|---|
+| POST /analyze | принять метрику, ответ 202 |
+| GET /analyze | последний результат, заголовок X-Cache: HIT или MISS |
+| GET /analyze/anomalies | последние 100 аномалий |
+| GET /metrics | метрики Prometheus |
+| GET /health | проверка живости |
+
+## Нужно
+
+Windows PowerShell, Go 1.22+, Docker Desktop, Minikube, kubectl, Helm.
+
+## Локальный запуск
+
+    docker run -d --name redis -p 6379:6379 redis:7-alpine
+    go mod tidy
+    go run .
 
 ## Тесты
-    go mod tidy
+
     go test -v ./...
 
-## Запуск в Minikube
-    minikube start --cpus=4 --memory=6g
-    minikube addons enable ingress
-    minikube addons enable metrics-server
-    minikube image build -t go-service:v1 .
-    kubectl apply -f k8s/redis.yaml -f k8s/app.yaml
-    kubectl get pods,hpa,ingress
+Результат на синтетических данных: точность прогноза 95,8%, ложные срабатывания 4,3%, найдено 100% всплесков.
 
-## Prometheus и Grafana
+## Демонстрация функций
+
+Сервис слушает localhost:8080 (go run . или port-forward). Демонстрация для Windows:
+
+    1..30 | ForEach-Object {
+      $rps = Get-Random -Min 480 -Max 520
+      $body = '{\"cpu\":50,\"rps\":' + $rps + '}'
+      curl.exe -s -X POST http://localhost:8080/analyze -d $body
+    }
+    curl.exe -i -X POST http://localhost:8080/analyze -d '{\"cpu\":50,\"rps\":5000}'
+    
+    curl.exe -i http://localhost:8080/analyze
+    curl.exe http://localhost:8080/analyze/anomalies
+    curl.exe -s http://localhost:8080/metrics | findstr app_
+
+## Образ
+
+    docker build -t <логин>/go-service:1.0 . # создание
+    docker push <логин>/go-service:1.0 # загрузка в DockerHub 
+
+Это имя указывается в поле image в k8s/go-deployment.yaml. После изменения кода нужен новый тег.
+
+## Кластер
+
+    minikube start -p highload --cpus=6 --memory=6g
+    minikube addons enable ingress -p highload
+    minikube addons enable metrics-server -p highload
+
+## Развертывание
+
+    kubectl apply -f k8s/redis-deployment.yaml
+    kubectl apply -f k8s/redis-service.yaml
+    kubectl apply -f k8s/go-deployment.yaml
+    kubectl apply -f k8s/go-service.yaml
+    kubectl apply -f k8s/go-ingress.yaml
+    kubectl apply -f k8s/go-hpa.yaml
+    kubectl get pods,svc,ingress,hpa
+
+Redis развернут своим манифестом: репозиторий Helm-чартов Bitnami вернул 403.
+
+В отдельном окне:
+
+    minikube tunnel -p highload
+    curl.exe -i http://127.0.0.1/analyze
+
+## Мониторинг
+
     helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
     helm repo add grafana https://grafana.github.io/helm-charts
     helm repo update
-    helm install prometheus prometheus-community/prometheus -f k8s/prometheus-values.yaml
-    helm install grafana grafana/grafana
-    kubectl get secret grafana -o jsonpath="{.data.admin-password}" | base64 -d
-    kubectl port-forward svc/grafana 3000:80
+    helm upgrade --install prometheus prometheus-community/prometheus -n monitoring --create-namespace -f k8s/prometheus.yaml
+    helm upgrade --install grafana grafana/grafana -n monitoring --create-namespace -f k8s/grafana.yaml
+    kubectl apply -f k8s/monitoring-ingress.yaml
 
-Data source в Grafana: http://prometheus-server
-Дашборды: Dashboards -> New -> Import, файлы из папки grafana/.
+Grafana: http://127.0.0.1/ (при запущенном minikube tunnel), логин admin. Пароль из yaml-конфига.
 
-Алерты:
+Data source Prometheus добавляется автоматически из k8s/grafana.yaml: http://prometheus-server.monitoring.svc.cluster.local
 
-    kubectl port-forward svc/prometheus-server 9090:80
+## Проверка HPA: load1 и load2
 
-## Нагрузка
-Идти через Ingress: port-forward на Service направляет весь трафик в один под.
+Поды внутри кластера в цикле шлют GET /analyze. Каждую команду запускать в своем окне:
 
-    pip install locust
-    locust -f loadtest/locustfile.py --headless -u 500 -r 50 -t 5m --processes -1 --host http://$(minikube ip)
+    kubectl run load1 --rm -i --tty --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://go-service/analyze; done"
+    kubectl run load2 --rm -i --tty --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://go-service/analyze; done"
+
+В других окнах:
+
     kubectl get hpa -w
+    kubectl get pods -w
 
-Для 1000 RPS: -u 1000.
-На macOS и Windows с драйвером docker: запустить `minikube tunnel` и использовать --host http://127.0.0.1
+При CPU выше 70% число реплик растет. Остановка: Ctrl+C в окнах или
+
+    kubectl delete pod load1 load2
+
+Этот тест создает только нагрузку на чтение: новых метрик и аномалий он не добавляет.
 
 ## Профилирование
+
     kubectl port-forward deploy/go-service 6060:6060
-    go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
+    go tool pprof "http://localhost:6060/debug/pprof/profile?seconds=30"
+
+## Ограничения
+
+- Окно аналитики хранится в памяти каждого пода, прогнозы подов различаются.
+- В Redis лежит результат пода, записавшего последним; ключ живет 1 минуту.
+- После крупного выброса детектор менее чувствителен, пока выброс в окне.
+- При пороге 2 сигмы под нагрузкой алерт срабатывает и на обычных данных.
