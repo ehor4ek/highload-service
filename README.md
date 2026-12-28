@@ -110,10 +110,19 @@ Data source Prometheus добавляется автоматически из k8
 
 Этот тест создает только нагрузку на чтение: новых метрик и аномалий он не добавляет.
 
-## Профилирование
+## Нагрузочное тестирование Locust
 
-    kubectl port-forward deploy/go-service 6060:6060
-    go tool pprof "http://localhost:6060/debug/pprof/profile?seconds=30"
+Нужно перенести loadtest/locustfile.py, задающий параметры запросов к сервису, на ноду Minikube в /root/locustfile.py
+
+Запуск нагрузочного тестирования на ноде Minikube (в контейнере Minikube):
+
+    docker exec -it highload /bin/bash
+    for i in {1..4}; do (locust -f /root/locustfile.py --worker --master-host=127.0.0.1&); done
+    locust -f /root/locustfile.py --headless --master --expect-workers=4 --host "http:/$(echo '/127.0.0.1')" --users 1050 --spawn-rate 50 --run-time 10m
+
+В другом окне для проверки масштабирования:
+
+    kubectl get hpa -w
 
 ## Ограничения
 

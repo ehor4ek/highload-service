@@ -1,10 +1,13 @@
 alertmanager:
-  enabled: false
+  enabled: true
 
 prometheus-pushgateway:
   enabled: false
 
 server:
+  global:
+    scrape_interval: 15s
+    evaluation_interval: 15s
   persistentVolume:
     enabled: true
     size: 5Gi
@@ -15,9 +18,14 @@ server:
     limits:
       memory: "1Gi"
 
-extraScrapeConfigs: |
-  - job_name: 'spring-boot-app'
-    scrape_interval: 15s
-    static_configs:
-      - targets: ['go-service.default.svc.cluster.local:80']
-    metrics_path: '/metrics'
+serverFiles:
+  alerting_rules.yml:
+    groups:
+      - name: go-service
+        rules:
+          - alert: TooManyAnomalies
+            expr: sum(increase(app_anomalies_total[1m])) > 5
+            labels:
+              severity: warning
+            annotations:
+              summary: "Больше 5 аномалий за минуту"
